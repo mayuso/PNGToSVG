@@ -8,7 +8,13 @@ use std::process;
 use pngtosvg::{convert_file_to_svg, convert_png_bytes_to_svg};
 
 #[derive(Parser)]
-#[command(version, about, long_about = None)]
+#[command(
+    version,
+    about,
+    long_about = None,
+    after_help = "Limits: a PNG whose decoded pixels need more than 512 MiB is rejected \
+                  (about 134 million pixels for 8-bit RGBA, e.g. 11,585 x 11,585)."
+)]
 struct Cli {
     /// Input file or directory, or `-` to read a PNG from stdin.
     /// SVG output goes to stdout for `-`, or for a single file when stdout is

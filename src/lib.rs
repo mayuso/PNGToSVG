@@ -1,14 +1,52 @@
-use image::RgbaImage;
+use image::{ImageDecoder, ImageError, ImageReader, Limits, RgbaImage};
 use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::io::{self, BufRead, Cursor, Seek};
+
+/// The most memory, in bytes, that decoding a PNG may use: 512 MiB, which is
+/// roughly 134 million pixels for an 8-bit RGBA image (about 11,585 × 11,585).
+/// Larger images are rejected with [`ImageTooLargeError`].
+pub const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Returned (boxed) by [`convert_file_to_svg`] and [`convert_png_bytes_to_svg`]
+/// when decoding the image would need more than [`MAX_DECODE_BYTES`].
+/// Use `downcast_ref::<ImageTooLargeError>()` on the error to detect it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageTooLargeError {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes needed to hold the decoded pixels.
+    pub required_bytes: u64,
+    /// The limit that was exceeded.
+    pub limit_bytes: u64,
+}
+
+impl fmt::Display for ImageTooLargeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MIB: u64 = 1024 * 1024;
+        write!(
+            f,
+            "image is too large to convert: {}x{} pixels needs {} MiB to decode, over the {} MiB limit",
+            self.width,
+            self.height,
+            self.required_bytes.div_ceil(MIB),
+            self.limit_bytes / MIB
+        )
+    }
+}
+
+impl Error for ImageTooLargeError {}
 
 /// Reads the image at `path` and converts it to an SVG string using
 /// [`rgba_image_to_svg_contiguous`].
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be opened or decoded as an image.
-pub fn convert_file_to_svg(path: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
-    let img = image::open(path)?.into_rgba8();
+/// Returns an error if the file cannot be opened or decoded as an image, or an
+/// [`ImageTooLargeError`] if decoding it would exceed [`MAX_DECODE_BYTES`].
+pub fn convert_file_to_svg(path: &std::path::Path) -> Result<String, Box<dyn Error>> {
+    let img = decode_rgba(|| ImageReader::open(path))?;
     Ok(rgba_image_to_svg_contiguous(&img))
 }
 
@@ -17,10 +55,45 @@ pub fn convert_file_to_svg(path: &std::path::Path) -> Result<String, Box<dyn std
 ///
 /// # Errors
 ///
-/// Returns an error if the bytes cannot be decoded as a PNG image.
-pub fn convert_png_bytes_to_svg(data: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
-    let img = image::load_from_memory(data)?.into_rgba8();
+/// Returns an error if the bytes cannot be decoded as a PNG image, or an
+/// [`ImageTooLargeError`] if decoding them would exceed [`MAX_DECODE_BYTES`].
+pub fn convert_png_bytes_to_svg(data: &[u8]) -> Result<String, Box<dyn Error>> {
+    let img = decode_rgba(|| ImageReader::new(Cursor::new(data)).with_guessed_format())?;
     Ok(rgba_image_to_svg_contiguous(&img))
+}
+
+/// Decodes the image from a reader that `open` creates, under
+/// [`MAX_DECODE_BYTES`]. If the limit is hit, `open` is called a second time
+/// to read only the header, so the error can report the image's size.
+fn decode_rgba<R: BufRead + Seek>(
+    open: impl Fn() -> io::Result<ImageReader<R>>,
+) -> Result<RgbaImage, Box<dyn Error>> {
+    let with_limits = |mut reader: ImageReader<R>| {
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(MAX_DECODE_BYTES);
+        reader.limits(limits);
+        reader
+    };
+
+    match with_limits(open()?).decode() {
+        Ok(img) => Ok(img.into_rgba8()),
+        Err(ImageError::Limits(e)) => {
+            let header = open().ok().and_then(|r| with_limits(r).into_decoder().ok());
+            match header {
+                Some(decoder) => {
+                    let (width, height) = decoder.dimensions();
+                    Err(Box::new(ImageTooLargeError {
+                        width,
+                        height,
+                        required_bytes: decoder.total_bytes(),
+                        limit_bytes: MAX_DECODE_BYTES,
+                    }))
+                }
+                None => Err(Box::new(ImageError::Limits(e))),
+            }
+        }
+        Err(e) => Err(Box::new(e)),
+    }
 }
 
 /// Converts an [`RgbaImage`] to an SVG string by finding contiguous regions

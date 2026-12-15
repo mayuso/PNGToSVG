@@ -35,6 +35,8 @@ When stdout is a terminal, `image.svg` is written next to `image.png`. When stdo
 
 *(Note for Linux/macOS: If not in your `PATH`, prefix the executable with `./`)*
 
+**Size limit:** PNGs that need more than 512 MiB to decode (about 134 million pixels for 8-bit RGBA) are rejected.
+
 ### Windows Desktop GUI
 You don't need the terminal to use this tool on Windows:
 * **Drag & Drop:** Drag your `.png` files directly onto the executable.
