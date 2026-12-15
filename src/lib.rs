@@ -47,7 +47,10 @@ impl Error for ImageTooLargeError {}
 /// [`ImageTooLargeError`] if decoding it would exceed [`MAX_DECODE_BYTES`].
 pub fn convert_file_to_svg(path: &std::path::Path) -> Result<String, Box<dyn Error>> {
     let img = decode_rgba(|| ImageReader::open(path))?;
-    Ok(rgba_image_to_svg_contiguous(&img))
+    let (width, height) = img.dimensions();
+    let paths = collect_paths(&img);
+    drop(img);
+    Ok(paths_to_string(width, height, paths))
 }
 
 /// Decodes PNG bytes and converts the image to an SVG string using
@@ -59,7 +62,50 @@ pub fn convert_file_to_svg(path: &std::path::Path) -> Result<String, Box<dyn Err
 /// [`ImageTooLargeError`] if decoding them would exceed [`MAX_DECODE_BYTES`].
 pub fn convert_png_bytes_to_svg(data: &[u8]) -> Result<String, Box<dyn Error>> {
     let img = decode_rgba(|| ImageReader::new(Cursor::new(data)).with_guessed_format())?;
-    Ok(rgba_image_to_svg_contiguous(&img))
+    let (width, height) = img.dimensions();
+    let paths = collect_paths(&img);
+    drop(img);
+    Ok(paths_to_string(width, height, paths))
+}
+
+/// Reads the image at `path` and writes its SVG to `out`, like
+/// [`convert_file_to_svg`] but without building the whole document as a
+/// `String`. Nothing is written to `out` unless the image decodes.
+///
+/// `out` receives many small writes, so pass a buffered writer such as
+/// [`std::io::BufWriter`]. It is flushed before this returns.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be opened or decoded as an image, an
+/// [`ImageTooLargeError`] if decoding it would exceed [`MAX_DECODE_BYTES`], or
+/// the [`io::Error`] from a failed write.
+pub fn write_file_svg<W: io::Write>(path: &std::path::Path, out: W) -> Result<(), Box<dyn Error>> {
+    let img = decode_rgba(|| ImageReader::open(path))?;
+    let (width, height) = img.dimensions();
+    let paths = collect_paths(&img);
+    drop(img);
+    Ok(emit_svg(width, height, paths, out)?)
+}
+
+/// Decodes PNG bytes and writes the image's SVG to `out`, like
+/// [`convert_png_bytes_to_svg`] but without building the whole document as a
+/// `String`. Nothing is written to `out` unless the image decodes.
+///
+/// `out` receives many small writes, so pass a buffered writer such as
+/// [`std::io::BufWriter`]. It is flushed before this returns.
+///
+/// # Errors
+///
+/// Returns an error if the bytes cannot be decoded as a PNG image, an
+/// [`ImageTooLargeError`] if decoding them would exceed [`MAX_DECODE_BYTES`],
+/// or the [`io::Error`] from a failed write.
+pub fn write_png_bytes_svg<W: io::Write>(data: &[u8], out: W) -> Result<(), Box<dyn Error>> {
+    let img = decode_rgba(|| ImageReader::new(Cursor::new(data)).with_guessed_format())?;
+    let (width, height) = img.dimensions();
+    let paths = collect_paths(&img);
+    drop(img);
+    Ok(emit_svg(width, height, paths, out)?)
 }
 
 /// Decodes the image from a reader that `open` creates, under
@@ -101,6 +147,40 @@ fn decode_rgba<R: BufRead + Seek>(
 /// Translucent paths are grouped by alpha value under `<g fill-opacity>`
 /// elements so the opacity is written once per alpha instead of once per path.
 pub fn rgba_image_to_svg_contiguous(img: &RgbaImage) -> String {
+    paths_to_string(img.width(), img.height(), collect_paths(img))
+}
+
+/// Writes the SVG for an [`RgbaImage`] to `out`. The output is byte-for-byte
+/// what [`rgba_image_to_svg_contiguous`] returns, without holding the whole
+/// document in memory.
+///
+/// `out` receives many small writes, so pass a buffered writer such as
+/// [`std::io::BufWriter`]. It is flushed before this returns.
+///
+/// # Errors
+///
+/// Returns the [`io::Error`] from a failed write or flush.
+pub fn write_rgba_image_svg<W: io::Write>(img: &RgbaImage, out: W) -> io::Result<()> {
+    emit_svg(img.width(), img.height(), collect_paths(img), out)
+}
+
+/// Path data per unique RGBA color, with the start point of the last subpath
+/// written to it (so later subpaths can use a shorter relative moveto).
+type PathsByColor = BTreeMap<[u8; 4], (String, (i32, i32))>;
+
+/// Emits the SVG into memory, reserving roughly its final size up front.
+fn paths_to_string(width: u32, height: u32, paths: PathsByColor) -> String {
+    // Path data plus `<path fill="#rrggbb" d="..."/>` per color, the header,
+    // and slack for the `<g fill-opacity>` groups.
+    let estimate = paths.values().map(|(d, _)| d.len() + 25).sum::<usize>() + 256;
+    let mut out = Vec::with_capacity(estimate);
+    emit_svg(width, height, paths, &mut out).expect("writing to a Vec<u8> cannot fail");
+    String::from_utf8(out).expect("SVG output is ASCII")
+}
+
+/// Flood-fills each contiguous region of identical color and traces its
+/// boundary into compact path data, accumulated per color.
+fn collect_paths(img: &RgbaImage) -> PathsByColor {
     let width = img.width();
     let height = img.height();
 
@@ -125,11 +205,9 @@ pub fn rgba_image_to_svg_contiguous(img: &RgbaImage) -> String {
     let mut current_edges = Vec::new();
     let mut used = Vec::new();
     let mut piece = Vec::new();
-    // Subpath data accumulated per unique RGBA color, along with the start
-    // point of the last emitted subpath (so later subpaths can use a shorter
-    // relative moveto). BTreeMap keeps emission order deterministic across
-    // runs so snapshot tests stay stable.
-    let mut paths_by_color: BTreeMap<[u8; 4], (String, (i32, i32))> = BTreeMap::new();
+    // BTreeMap keeps emission order deterministic across runs so snapshot
+    // tests stay stable.
+    let mut paths_by_color = PathsByColor::new();
 
     for y in 0..height {
         for x in 0..width {
@@ -279,25 +357,29 @@ pub fn rgba_image_to_svg_contiguous(img: &RgbaImage) -> String {
         }
     }
 
-    let mut svg = String::with_capacity((width * height * 3) as usize);
-    svg.push_str(&svg_header(width, height));
+    paths_by_color
+}
+
+/// Writes the SVG document for `paths` to `out`, then flushes it.
+fn emit_svg<W: io::Write>(
+    width: u32,
+    height: u32,
+    paths: PathsByColor,
+    mut out: W,
+) -> io::Result<()> {
+    out.write_all(svg_header(width, height).as_bytes())?;
 
     // Regions are geometrically disjoint, so paint order does not affect the
     // rendered result: opaque paths are emitted directly, translucent ones are
     // grouped by alpha so the opacity is written once per group.
     let mut translucent_by_alpha: BTreeMap<u8, Vec<([u8; 4], String)>> = BTreeMap::new();
 
-    for (color, (data, _)) in paths_by_color {
-        let [r, g, b, a] = color;
-        if a == 255 {
-            let _ = write!(
-                svg,
-                r##"<path fill="#{:02x}{:02x}{:02x}" d="{}"/>"##,
-                r, g, b, data
-            );
+    for (color, (data, _)) in paths {
+        if color[3] == 255 {
+            write_path(&mut out, color, &data)?;
         } else {
             translucent_by_alpha
-                .entry(a)
+                .entry(color[3])
                 .or_default()
                 .push((color, data));
         }
@@ -307,19 +389,25 @@ pub fn rgba_image_to_svg_contiguous(img: &RgbaImage) -> String {
         // 3 decimals is the minimum precision for a byte-exact alpha round-trip
         // (round(a/255 * 255) == a for all a in 1..=254).
         let opacity = f32::from(*a) / 255.0;
-        let _ = write!(svg, r##"<g fill-opacity="{:.3}">"##, opacity);
-        for ([r, g, b, _], data) in paths {
-            let _ = write!(
-                svg,
-                r##"<path fill="#{:02x}{:02x}{:02x}" d="{}"/>"##,
-                r, g, b, data
-            );
+        write!(out, r##"<g fill-opacity="{:.3}">"##, opacity)?;
+        for (color, data) in paths {
+            write_path(&mut out, *color, data)?;
         }
-        svg.push_str("</g>");
+        out.write_all(b"</g>")?;
     }
 
-    svg.push_str("</svg>\n");
-    svg
+    out.write_all(b"</svg>\n")?;
+    // Flush here: a `BufWriter` passed by value would otherwise flush on
+    // drop, which discards the error.
+    out.flush()
+}
+
+/// Writes one `<path>` element. The path data, often most of the output, goes
+/// out in a single `write_all`.
+fn write_path<W: io::Write>(out: &mut W, [r, g, b, _]: [u8; 4], data: &str) -> io::Result<()> {
+    write!(out, r##"<path fill="#{:02x}{:02x}{:02x}" d=""##, r, g, b)?;
+    out.write_all(data.as_bytes())?;
+    out.write_all(b"\"/>")
 }
 
 /// Generates the SVG opening tag. The XML declaration and DOCTYPE are
@@ -331,4 +419,73 @@ fn svg_header(width: u32, height: u32) -> String {
 "#,
         width, height
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+    use std::io::Write;
+
+    /// Fails only the `fail_at`-th call to `write` (or the flush), and accepts
+    /// every other call. A failure that is not sticky is the one a dropped
+    /// error would hide: later writes succeed and the result looks fine.
+    struct FailOnce {
+        fail_at: usize,
+        fail_flush: bool,
+        calls: usize,
+    }
+
+    impl Write for FailOnce {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls - 1 == self.fail_at {
+                return Err(io::Error::other("disk full"));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush {
+                return Err(io::Error::other("disk full"));
+            }
+            Ok(())
+        }
+    }
+
+    /// Fails each write call in turn, and the flush, so a write in `emit_svg`
+    /// whose error is dropped (`let _ = write!`) makes this test fail.
+    #[test]
+    fn every_write_error_is_returned() {
+        // Opaque and translucent pixels, so the `<g fill-opacity>` path runs too.
+        let mut img = RgbaImage::from_pixel(3, 2, Rgba([255, 0, 0, 255]));
+        img.put_pixel(1, 0, Rgba([0, 0, 255, 128]));
+
+        let mut counter = FailOnce {
+            fail_at: usize::MAX,
+            fail_flush: false,
+            calls: 0,
+        };
+        write_rgba_image_svg(&img, &mut counter).expect("no failure injected");
+
+        for fail_at in 0..counter.calls {
+            let writer = FailOnce {
+                fail_at,
+                fail_flush: false,
+                calls: 0,
+            };
+            let result = write_rgba_image_svg(&img, writer);
+            assert!(result.is_err(), "write call {fail_at} failed silently");
+        }
+
+        let writer = FailOnce {
+            fail_at: usize::MAX,
+            fail_flush: true,
+            calls: 0,
+        };
+        assert!(
+            write_rgba_image_svg(&img, writer).is_err(),
+            "flush failed silently"
+        );
+    }
 }

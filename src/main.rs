@@ -1,11 +1,11 @@
 use clap::Parser;
 use rayon::prelude::*;
-use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
-use pngtosvg::{convert_file_to_svg, convert_png_bytes_to_svg};
+use pngtosvg::{write_file_svg, write_png_bytes_svg};
 
 #[derive(Parser)]
 #[command(
@@ -28,13 +28,91 @@ struct Cli {
     output: Option<PathBuf>,
 }
 
-/// Writes `svg` to `output`, or to stdout when `output` is `None` or `-`.
-fn write_svg(svg: &str, output: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
-    match output {
-        Some(path) if path.as_os_str() != "-" => fs::write(path, svg)
-            .map_err(|e| format!("Failed to write {}: {e}", path.display()).into()),
-        _ => Ok(io::stdout().write_all(svg.as_bytes())?),
+/// A PNG to convert: a file, or bytes read from stdin.
+enum Input<'a> {
+    File(&'a Path),
+    Stdin(&'a [u8]),
+}
+
+/// Passes writes through to `inner` and records whether any failed, so a
+/// write error can be reported apart from a decode error.
+struct Tracked<W> {
+    inner: W,
+    failed: bool,
+}
+
+impl<W: Write> Write for Tracked<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(buf);
+        self.failed |= result.is_err();
+        result
     }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.inner.flush();
+        self.failed |= result.is_err();
+        result
+    }
+}
+
+/// A buffered file that is created on the first write, so a PNG that fails
+/// to decode neither creates nor truncates its output file.
+struct LazyFile<'a> {
+    path: &'a Path,
+    file: Option<BufWriter<File>>,
+}
+
+impl Write for LazyFile<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => self.file.insert(BufWriter::new(File::create(self.path)?)),
+        };
+        file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), Write::flush)
+    }
+}
+
+/// Converts `input` and streams the SVG to `output`, or to stdout when
+/// `output` is `None` or `-`. On failure, returns a message for the user.
+fn convert(input: &Input, output: Option<&Path>) -> Result<(), String> {
+    fn run<W: Write>(input: &Input, out: W) -> Result<(), Box<dyn std::error::Error>> {
+        match input {
+            Input::File(path) => write_file_svg(path, out),
+            Input::Stdin(bytes) => write_png_bytes_svg(bytes, out),
+        }
+    }
+
+    let (result, write_failed, target) = match output {
+        Some(path) if path.as_os_str() != "-" => {
+            let mut sink = Tracked {
+                inner: LazyFile { path, file: None },
+                failed: false,
+            };
+            (run(input, &mut sink), sink.failed, format!("{path:?}"))
+        }
+        _ => {
+            let mut sink = Tracked {
+                inner: BufWriter::new(io::stdout().lock()),
+                failed: false,
+            };
+            (run(input, &mut sink), sink.failed, "stdout".to_string())
+        }
+    };
+
+    result.map_err(|e| {
+        if write_failed {
+            format!("Failed to write {target}: {e}")
+        } else {
+            match input {
+                Input::File(path) => format!("Failed to convert {path:?}: {e}"),
+                Input::Stdin(_) => format!("Failed to convert stdin: {e}"),
+            }
+        }
+    })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -45,13 +123,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if input_path.as_os_str() == "-" {
         let mut png_bytes = Vec::new();
         io::stdin().read_to_end(&mut png_bytes)?;
-        match convert_png_bytes_to_svg(&png_bytes) {
-            Ok(svg) => return write_svg(&svg, output.as_deref()),
-            Err(e) => {
-                eprintln!("Failed to convert stdin: {e}");
-                process::exit(1);
-            }
+        if let Err(message) = convert(&Input::Stdin(&png_bytes), output.as_deref()) {
+            eprintln!("{message}");
+            process::exit(1);
         }
+        return Ok(());
     }
 
     if !input_path.exists() {
@@ -65,13 +141,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             process::exit(1);
         }
         if output.is_some() || !io::stdout().is_terminal() {
-            match convert_file_to_svg(&input_path) {
-                Ok(svg) => return write_svg(&svg, output.as_deref()),
-                Err(e) => {
-                    eprintln!("Failed to convert {input_path:?}: {e}");
-                    process::exit(1);
-                }
+            if let Err(message) = convert(&Input::File(&input_path), output.as_deref()) {
+                eprintln!("{message}");
+                process::exit(1);
             }
+            return Ok(());
         }
         vec![input_path]
     } else if input_path.is_dir() {
@@ -98,19 +172,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             println!("Converting {:?}...", path.file_name().unwrap_or_default());
 
-            match convert_file_to_svg(path) {
-                Ok(svg_content) => match fs::write(&output_path, svg_content) {
-                    Ok(()) => {
-                        println!("Success: {:?}", output_path.file_name().unwrap_or_default());
-                        false
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to write {output_path:?}: {e}");
-                        true
-                    }
-                },
-                Err(e) => {
-                    eprintln!("Failed to convert {path:?}: {e}");
+            match convert(&Input::File(path), Some(&output_path)) {
+                Ok(()) => {
+                    println!("Success: {:?}", output_path.file_name().unwrap_or_default());
+                    false
+                }
+                Err(message) => {
+                    eprintln!("{message}");
                     true
                 }
             }

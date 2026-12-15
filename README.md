@@ -65,4 +65,15 @@ fn main() {
 }
 ```
 
+**Writing directly to a file or other `std::io::Write`** (avoids building the whole SVG as a `String`):
+```rust
+use pngtosvg::write_file_svg;
+use std::{fs::File, io::BufWriter, path::Path};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let out = BufWriter::new(File::create("image.svg")?);
+    write_file_svg(Path::new("image.png"), out)
+}
+```
+
 For advanced features, including in-memory `RgbaImage` conversions, please read the **[official documentation on docs.rs](https://docs.rs/pngtosvg)**.

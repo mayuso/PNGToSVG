@@ -152,6 +152,65 @@ fn output_dash_writes_svg_to_stdout() {
 }
 
 #[test]
+fn failed_conversion_leaves_existing_svg_untouched() {
+    let dir = std::env::temp_dir().join(format!("pngtosvg_keep_svg_{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let bad = dir.join("bad.png");
+    let old_svg = dir.join("bad.svg");
+    let custom = dir.join("custom.svg");
+    fs::write(&bad, b"not a png").expect("write bad file");
+    fs::write(&old_svg, "old").expect("write existing svg");
+    fs::write(&custom, "old").expect("write existing -o target");
+
+    // Directory mode writes next to the input.
+    let dir_run = Command::new(env!("CARGO_BIN_EXE_pngtosvg"))
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pngtosvg on directory");
+    // `-o` names the target directly.
+    let flag_run = Command::new(env!("CARGO_BIN_EXE_pngtosvg"))
+        .arg(&bad)
+        .arg("-o")
+        .arg(&custom)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pngtosvg with -o");
+
+    let old_svg_after = fs::read_to_string(&old_svg);
+    let custom_after = fs::read_to_string(&custom);
+    fs::remove_dir_all(&dir).ok();
+
+    assert!(!dir_run.status.success());
+    assert!(!flag_run.status.success());
+    assert_eq!(old_svg_after.expect("read bad.svg"), "old");
+    assert_eq!(custom_after.expect("read custom.svg"), "old");
+}
+
+#[test]
+fn failed_conversion_creates_no_output_file() {
+    let dir = std::env::temp_dir().join(format!("pngtosvg_no_output_{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let bad = dir.join("bad.png");
+    let out_path = dir.join("out.svg");
+    fs::write(&bad, b"not a png").expect("write bad file");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pngtosvg"))
+        .arg(&bad)
+        .arg("-o")
+        .arg(&out_path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pngtosvg");
+
+    let created = out_path.exists();
+    fs::remove_dir_all(&dir).ok();
+
+    assert!(!output.status.success());
+    assert!(!created, "no output file should be created");
+}
+
+#[test]
 fn output_flag_with_directory_fails() {
     let output = Command::new(env!("CARGO_BIN_EXE_pngtosvg"))
         .arg("tests/fixtures/images")
