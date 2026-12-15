@@ -413,11 +413,16 @@ fn write_path<W: io::Write>(out: &mut W, [r, g, b, _]: [u8; 4], data: &str) -> i
 /// Generates the SVG opening tag. The XML declaration and DOCTYPE are
 /// intentionally omitted: the SVG WG discourages the DOCTYPE and no modern
 /// consumer needs either.
+///
+/// `viewBox` makes the drawing scale with the element when it is resized (by
+/// CSS, for example). `shape-rendering="crispEdges"` turns off anti-aliasing:
+/// every edge lies on the pixel grid, so at 1x nothing changes, but at
+/// fractional zoom anti-aliased neighbouring paths each cover part of the
+/// boundary pixel and leave see-through hairline seams between them.
 fn svg_header(width: u32, height: u32) -> String {
     format!(
-        r#"<svg width="{}" height="{}" xmlns="http://www.w3.org/2000/svg">
-"#,
-        width, height
+        r#"<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg">
+"#
     )
 }
 
