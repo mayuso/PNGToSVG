@@ -1,7 +1,8 @@
 use image::{ImageDecoder, ImageError, ImageReader, Limits, RgbaImage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, BufRead, Cursor, Seek};
 
 /// The most memory, in bytes, that decoding a PNG may use: 512 MiB, which is
@@ -109,37 +110,82 @@ pub fn write_png_bytes_svg<W: io::Write>(data: &[u8], out: W) -> Result<(), Box<
 }
 
 /// Decodes the image from a reader that `open` creates, under
-/// [`MAX_DECODE_BYTES`]. If the limit is hit, `open` is called a second time
-/// to read only the header, so the error can report the image's size.
+/// [`MAX_DECODE_BYTES`].
+///
+/// 8-bit RGB, gray and gray+alpha images are decoded straight into the RGBA
+/// buffer and widened in place, so their decoded pixels and the RGBA copy are
+/// never in memory at the same time. Other formats go through
+/// [`image::DynamicImage::into_rgba8`].
 fn decode_rgba<R: BufRead + Seek>(
-    open: impl Fn() -> io::Result<ImageReader<R>>,
+    open: impl FnOnce() -> io::Result<ImageReader<R>>,
 ) -> Result<RgbaImage, Box<dyn Error>> {
-    let with_limits = |mut reader: ImageReader<R>| {
-        let mut limits = Limits::default();
-        limits.max_alloc = Some(MAX_DECODE_BYTES);
-        reader.limits(limits);
-        reader
+    let mut reader = open()?;
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let decoder = reader.into_decoder()?;
+
+    let (width, height) = decoder.dimensions();
+    let total_bytes = decoder.total_bytes();
+    let too_large = || ImageTooLargeError {
+        width,
+        height,
+        required_bytes: total_bytes,
+        limit_bytes: MAX_DECODE_BYTES,
+    };
+    // The same check `ImageReader::decode` makes before allocating.
+    if total_bytes > MAX_DECODE_BYTES {
+        return Err(Box::new(too_large()));
+    }
+    let limit_error = |e: ImageError| -> Box<dyn Error> {
+        match e {
+            ImageError::Limits(_) => Box::new(too_large()),
+            e => Box::new(e),
+        }
     };
 
-    match with_limits(open()?).decode() {
-        Ok(img) => Ok(img.into_rgba8()),
-        Err(ImageError::Limits(e)) => {
-            let header = open().ok().and_then(|r| with_limits(r).into_decoder().ok());
-            match header {
-                Some(decoder) => {
-                    let (width, height) = decoder.dimensions();
-                    Err(Box::new(ImageTooLargeError {
-                        width,
-                        height,
-                        required_bytes: decoder.total_bytes(),
-                        limit_bytes: MAX_DECODE_BYTES,
-                    }))
-                }
-                None => Err(Box::new(ImageError::Limits(e))),
+    let channels = match decoder.color_type() {
+        image::ColorType::L8 => 1,
+        image::ColorType::La8 => 2,
+        image::ColorType::Rgb8 => 3,
+        image::ColorType::Rgba8 => 4,
+        _ => {
+            let img = image::DynamicImage::from_decoder(decoder).map_err(limit_error)?;
+            return Ok(img.into_rgba8());
+        }
+    };
+
+    let pixel_count = width as usize * height as usize;
+    let mut buf = vec![0u8; pixel_count * 4];
+    decoder
+        .read_image(&mut buf[..total_bytes as usize])
+        .map_err(limit_error)?;
+
+    // Widen from the last pixel back: pixel `i` moves from `channels * i` to
+    // `4 * i`, never before its source, so no unread pixel is overwritten.
+    match channels {
+        1 => {
+            for i in (0..pixel_count).rev() {
+                let l = buf[i];
+                buf[4 * i..4 * i + 4].copy_from_slice(&[l, l, l, 255]);
             }
         }
-        Err(e) => Err(Box::new(e)),
+        2 => {
+            for i in (0..pixel_count).rev() {
+                let (l, a) = (buf[2 * i], buf[2 * i + 1]);
+                buf[4 * i..4 * i + 4].copy_from_slice(&[l, l, l, a]);
+            }
+        }
+        3 => {
+            for i in (0..pixel_count).rev() {
+                let (r, g, b) = (buf[3 * i], buf[3 * i + 1], buf[3 * i + 2]);
+                buf[4 * i..4 * i + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        _ => {}
     }
+
+    Ok(RgbaImage::from_raw(width, height, buf).expect("buffer holds width * height RGBA pixels"))
 }
 
 /// Converts an [`RgbaImage`] to an SVG string by finding contiguous regions
@@ -165,151 +211,244 @@ pub fn write_rgba_image_svg<W: io::Write>(img: &RgbaImage, out: W) -> io::Result
 }
 
 /// Path data per unique RGBA color, with the start point of the last subpath
-/// written to it (so later subpaths can use a shorter relative moveto).
-type PathsByColor = BTreeMap<[u8; 4], (String, (i32, i32))>;
+/// written to it (so later subpaths can use a shorter relative moveto),
+/// sorted by color so the output is deterministic.
+type PathsByColor = Vec<([u8; 4], (String, (i32, i32)))>;
+
+/// A cheap hasher for 4-byte colors: the default SipHash is far slower and
+/// gains nothing here.
+#[derive(Default)]
+struct ColorHasher(u64);
+
+impl Hasher for ColorHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 << 8) | u64::from(b);
+        }
+    }
+
+    fn write_usize(&mut self, _: usize) {}
+
+    fn finish(&self) -> u64 {
+        let h = (self.0 | 1 << 40).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^ (h >> 32)
+    }
+}
 
 /// Emits the SVG into memory, reserving roughly its final size up front.
 fn paths_to_string(width: u32, height: u32, paths: PathsByColor) -> String {
     // Path data plus `<path fill="#rrggbb" d="..."/>` per color, the header,
     // and slack for the `<g fill-opacity>` groups.
-    let estimate = paths.values().map(|(d, _)| d.len() + 25).sum::<usize>() + 256;
+    let estimate = paths.iter().map(|(_, (d, _))| d.len() + 25).sum::<usize>() + 256;
     let mut out = Vec::with_capacity(estimate);
     emit_svg(width, height, paths, &mut out).expect("writing to a Vec<u8> cannot fail");
     String::from_utf8(out).expect("SVG output is ASCII")
 }
 
+/// One bit per pixel: an eighth of the memory of a `Vec<bool>`.
+struct BitSet(Vec<u64>);
+
+impl BitSet {
+    fn new(len: usize) -> Self {
+        BitSet(vec![0; len.div_ceil(64)])
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> bool {
+        (self.0[i / 64] >> (i % 64)) & 1 != 0
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize) {
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+}
+
+// A boundary edge is a unit step between two pixel corners ("vertices"),
+// packed into a `u64` as `vertex << 2 | direction`, where vertex `(x, y)` is
+// `x * (height + 1) + y`. The direction codes follow the order of the end
+// point for a fixed start, so sorting the packed edges gives the same order as
+// sorting `((start_x, start_y), (end_x, end_y))` tuples. That order decides
+// where each subpath starts, so it must not change.
+const LEFT: u64 = 0;
+const UP: u64 = 1;
+const DOWN: u64 = 2;
+const RIGHT: u64 = 3;
+
+/// `(dx, dy)` of each direction code.
+const STEP: [(i32, i32); 4] = [(-1, 0), (0, -1), (0, 1), (1, 0)];
+
+/// The order in which a contour tries to continue from a vertex.
+const TRACE_ORDER: [u64; 4] = [DOWN, RIGHT, UP, LEFT];
+
 /// Flood-fills each contiguous region of identical color and traces its
 /// boundary into compact path data, accumulated per color.
 fn collect_paths(img: &RgbaImage) -> PathsByColor {
-    let width = img.width();
-    let height = img.height();
+    let width = img.width() as usize;
+    let height = img.height() as usize;
+    let pixels = &img.as_raw().as_chunks::<4>().0[..width * height];
 
-    let raw = img.as_raw();
-    let get_rgba = |x: u32, y: u32| -> [u8; 4] {
-        let i = ((y * width + x) * 4) as usize;
-        [raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]
-    };
+    // Vertex index of `(x, y)` is `x * stride + y`.
+    let stride = height as u64 + 1;
+    let edge = |x: usize, y: usize, dir: u64| ((x as u64 * stride + y as u64) << 2) | dir;
+    // How the vertex index changes for each direction code.
+    let vertex_step = [stride.wrapping_neg(), u64::MAX, 1, stride];
 
-    let mut visited = vec![false; (width * height) as usize];
-
-    let edges_offsets = [
-        ((-1, 0), ((0, 0), (0, 1))),
-        ((0, 1), ((0, 1), (1, 1))),
-        ((1, 0), ((1, 1), (1, 0))),
-        ((0, -1), ((1, 0), (0, 0))),
-    ];
+    let mut visited = BitSet::new(width * height);
 
     use std::fmt::Write;
 
-    let mut queue = Vec::new();
-    let mut current_edges = Vec::new();
+    let mut seeds: Vec<(u32, u32)> = Vec::new();
+    let mut edges: Vec<u64> = Vec::new();
     let mut used = Vec::new();
-    let mut piece = Vec::new();
-    // BTreeMap keeps emission order deterministic across runs so snapshot
-    // tests stay stable.
+    let mut piece: Vec<(i32, i32)> = Vec::new();
     let mut paths_by_color = PathsByColor::new();
+    // Index into `paths_by_color` for each color: small entries, so lookups
+    // are cheap and the table adds little memory.
+    let mut index_of: HashMap<[u8; 4], u32, BuildHasherDefault<ColorHasher>> = HashMap::default();
 
     for y in 0..height {
         for x in 0..width {
-            let idx = (y * width + x) as usize;
-            if visited[idx] {
+            let idx = y * width + x;
+            if visited.get(idx) {
                 continue;
             }
 
-            let colors = get_rgba(x, y);
-            if colors[3] == 0 {
-                visited[idx] = true;
+            let color = pixels[idx];
+            if color[3] == 0 {
                 continue;
             }
 
-            queue.clear();
-            queue.push((x as i32, y as i32));
-            visited[idx] = true;
+            // Scanline flood fill: each seed grows into its whole horizontal
+            // run of `color`. Runs are maximal, so a run is either entirely
+            // visited or not at all.
+            edges.clear();
+            seeds.clear();
+            seeds.push((x as u32, y as u32));
 
-            current_edges.clear();
+            while let Some((sx, sy)) = seeds.pop() {
+                let (sx, sy) = (sx as usize, sy as usize);
+                let row = sy * width;
+                if visited.get(row + sx) {
+                    continue;
+                }
 
-            while let Some(here) = queue.pop() {
-                for &(offset, (start_offset, end_offset)) in &edges_offsets {
-                    let nx = here.0 + offset.0;
-                    let ny = here.1 + offset.1;
+                let mut x0 = sx;
+                while x0 > 0 && pixels[row + x0 - 1] == color {
+                    x0 -= 1;
+                }
+                let mut x1 = sx;
+                while x1 + 1 < width && pixels[row + x1 + 1] == color {
+                    x1 += 1;
+                }
+                for i in row + x0..=row + x1 {
+                    visited.set(i);
+                }
 
-                    let is_boundary;
+                // The run's left and right sides are always boundaries.
+                edges.push(edge(x0, sy, DOWN));
+                edges.push(edge(x1 + 1, sy + 1, UP));
 
-                    if nx < 0 || nx >= width as i32 || ny < 0 || ny >= height as i32 {
-                        is_boundary = true;
-                    } else {
-                        let nx_u = nx as u32;
-                        let ny_u = ny as u32;
-
-                        if get_rgba(nx_u, ny_u) == colors {
-                            is_boundary = false;
-                            let n_idx = (ny_u * width + nx_u) as usize;
-                            if !visited[n_idx] {
-                                visited[n_idx] = true;
-                                queue.push((nx, ny));
+                // Above: a boundary on top of each pixel unless the pixel
+                // above matches; matching stretches not yet visited are seeds.
+                let above = sy.checked_sub(1).map(|ny| ny * width);
+                let mut prev_same = false;
+                for px in x0..=x1 {
+                    match above {
+                        Some(nrow) if pixels[nrow + px] == color => {
+                            if !prev_same && !visited.get(nrow + px) {
+                                seeds.push((px as u32, sy as u32 - 1));
                             }
-                        } else {
-                            is_boundary = true;
+                            prev_same = true;
+                        }
+                        _ => {
+                            edges.push(edge(px + 1, sy, LEFT));
+                            prev_same = false;
                         }
                     }
+                }
 
-                    if is_boundary {
-                        let start = (here.0 + start_offset.0, here.1 + start_offset.1);
-                        let end = (here.0 + end_offset.0, here.1 + end_offset.1);
-                        current_edges.push((start, end));
+                // Below, likewise.
+                let below = (sy + 1 < height).then(|| (sy + 1) * width);
+                let mut prev_same = false;
+                for px in x0..=x1 {
+                    match below {
+                        Some(nrow) if pixels[nrow + px] == color => {
+                            if !prev_same && !visited.get(nrow + px) {
+                                seeds.push((px as u32, sy as u32 + 1));
+                            }
+                            prev_same = true;
+                        }
+                        _ => {
+                            edges.push(edge(px, sy + 1, RIGHT));
+                            prev_same = false;
+                        }
                     }
                 }
             }
 
-            if current_edges.is_empty() {
-                continue;
-            }
-
-            current_edges.sort_unstable();
+            edges.sort_unstable();
 
             used.clear();
-            used.resize(current_edges.len(), false);
+            used.resize(edges.len(), false);
 
-            let directions = [(0, 1), (1, 0), (0, -1), (-1, 0)];
-            let (buf, last_start) = paths_by_color.entry(colors).or_default();
+            let slot = *index_of.entry(color).or_insert_with(|| {
+                paths_by_color.push((color, Default::default()));
+                (paths_by_color.len() - 1) as u32
+            });
+            let (buf, last_start) = &mut paths_by_color[slot as usize].1;
 
-            for i in 0..current_edges.len() {
+            for i in 0..edges.len() {
                 if used[i] {
                     continue;
                 }
                 used[i] = true;
-                let first_edge = current_edges[i];
+                let first_edge = edges[i];
+
+                let first_vertex = first_edge >> 2;
+                let start = (
+                    (first_vertex / stride) as i32,
+                    (first_vertex % stride) as i32,
+                );
+                let (dx, dy) = STEP[(first_edge & 3) as usize];
+                let mut vertex = first_vertex.wrapping_add(vertex_step[(first_edge & 3) as usize]);
 
                 piece.clear();
-                piece.push(first_edge.0);
-                piece.push(first_edge.1);
+                piece.push(start);
+                piece.push((start.0 + dx, start.1 + dy));
+                let mut last_dir = first_edge & 3;
 
                 loop {
-                    let last_point = *piece.last().unwrap();
+                    // Edges leaving `vertex` are adjacent in the sorted list,
+                    // at most one per direction.
+                    let base = vertex << 2;
+                    let block_start = edges.partition_point(|&e| e < base);
+                    let block = &edges[block_start..(block_start + 4).min(edges.len())];
+
                     let mut found = false;
-
-                    for &direction in &directions {
-                        let next_point = (last_point.0 + direction.0, last_point.1 + direction.1);
-                        let next_edge = (last_point, next_point);
-
-                        if let Ok(idx) = current_edges.binary_search(&next_edge)
-                            && !used[idx]
-                        {
-                            used[idx] = true;
-
-                            if piece.len() >= 2 {
-                                let prev_direction = (
-                                    piece[piece.len() - 1].0 - piece[piece.len() - 2].0,
-                                    piece[piece.len() - 1].1 - piece[piece.len() - 2].1,
-                                );
-                                if prev_direction == direction {
-                                    piece.pop();
-                                }
-                            }
-                            piece.push(next_point);
-                            found = true;
-                            break;
+                    for dir in TRACE_ORDER {
+                        let Some(j) = block.iter().position(|&e| e == base | dir) else {
+                            continue;
+                        };
+                        let j = block_start + j;
+                        if used[j] {
+                            continue;
                         }
+                        used[j] = true;
+
+                        let step = STEP[dir as usize];
+                        let last_point = *piece.last().unwrap();
+                        let next_point = (last_point.0 + step.0, last_point.1 + step.1);
+                        // A step in the same direction extends the last
+                        // segment, so each straight side is one `h` or `v`.
+                        if dir == last_dir {
+                            piece.pop();
+                        }
+                        piece.push(next_point);
+                        last_dir = dir;
+                        vertex = vertex.wrapping_add(vertex_step[dir as usize]);
+                        found = true;
+                        break;
                     }
 
                     if !found || piece.first() == piece.last() {
@@ -357,6 +496,10 @@ fn collect_paths(img: &RgbaImage) -> PathsByColor {
         }
     }
 
+    drop(index_of);
+    // Spare capacity would otherwise stay allocated while the SVG is written.
+    paths_by_color.shrink_to_fit();
+    paths_by_color.sort_unstable_by_key(|(color, _)| *color);
     paths_by_color
 }
 
@@ -455,6 +598,36 @@ mod tests {
                 return Err(io::Error::other("disk full"));
             }
             Ok(())
+        }
+    }
+
+    /// 8-bit gray, gray+alpha and RGB PNGs are widened to RGBA in place; the
+    /// result must match the `image` crate's own conversion exactly.
+    #[test]
+    fn in_place_widening_matches_into_rgba8() {
+        use image::{DynamicImage, GrayAlphaImage, GrayImage, RgbImage};
+
+        let value = |x: u32, y: u32, c: u32| ((x * 37 + y * 101 + c * 59) % 256) as u8;
+        let images = [
+            DynamicImage::ImageLuma8(GrayImage::from_fn(7, 5, |x, y| {
+                image::Luma([value(x, y, 0)])
+            })),
+            DynamicImage::ImageLumaA8(GrayAlphaImage::from_fn(7, 5, |x, y| {
+                image::LumaA([value(x, y, 0), value(x, y, 1)])
+            })),
+            DynamicImage::ImageRgb8(RgbImage::from_fn(7, 5, |x, y| {
+                image::Rgb([value(x, y, 0), value(x, y, 1), value(x, y, 2)])
+            })),
+        ];
+
+        for img in images {
+            let mut png = Vec::new();
+            img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let decoded =
+                decode_rgba(|| ImageReader::new(Cursor::new(&png[..])).with_guessed_format())
+                    .unwrap();
+            assert_eq!(decoded, img.to_rgba8(), "{:?}", img.color());
         }
     }
 
