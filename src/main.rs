@@ -7,6 +7,12 @@ use std::process;
 
 use pngtosvg::{write_file_svg, write_png_bytes_svg};
 
+fn has_png_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+}
+
 #[derive(Parser)]
 #[command(
     version,
@@ -136,7 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let files_to_process: Vec<PathBuf> = if input_path.is_file() {
-        if input_path.extension().and_then(|s| s.to_str()) != Some("png") {
+        if !has_png_extension(&input_path) {
             eprintln!("Error: The provided file is not a PNG.");
             process::exit(1);
         }
@@ -157,9 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::read_dir(&input_path)?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("png")
-            })
+            .filter(|path| path.is_file() && has_png_extension(path))
             .collect()
     } else {
         Vec::new()
