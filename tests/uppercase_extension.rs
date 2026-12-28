@@ -4,8 +4,11 @@ use std::process::{Command, Stdio};
 
 /// Returns true when the temp directory cannot hold two paths that differ only
 /// by ASCII case (typical macOS/Windows defaults).
-fn filesystem_is_case_insensitive() -> bool {
-    let dir = std::env::temp_dir().join(format!("pngtosvg_case_probe_{}", std::process::id()));
+fn filesystem_is_case_insensitive(test_name: &str) -> bool {
+    let dir = std::env::temp_dir().join(format!(
+        "pngtosvg_case_probe_{test_name}_{}",
+        std::process::id()
+    ));
     if fs::create_dir_all(&dir).is_err() {
         return false;
     }
@@ -95,7 +98,7 @@ fn directory_includes_mixed_case_png_extensions() {
 
 #[test]
 fn directory_same_stem_different_extension_case_reports_collision() {
-    if filesystem_is_case_insensitive() {
+    if filesystem_is_case_insensitive("same_stem_collision") {
         eprintln!("skipping collision test on case-insensitive filesystem");
         return;
     }
@@ -141,7 +144,7 @@ fn directory_same_stem_different_extension_case_reports_collision() {
 
 #[test]
 fn directory_collision_without_lowercase_png_picks_sorted_winner() {
-    if filesystem_is_case_insensitive() {
+    if filesystem_is_case_insensitive("sorted_collision_winner") {
         eprintln!("skipping collision test on case-insensitive filesystem");
         return;
     }
