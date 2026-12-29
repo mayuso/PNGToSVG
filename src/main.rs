@@ -1,11 +1,64 @@
 use clap::Parser;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
 use pngtosvg::{write_file_svg, write_png_bytes_svg};
+
+fn has_png_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+}
+
+fn has_lowercase_png_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext == "png")
+}
+
+/// When several PNG paths share the same `.svg` output (e.g. `foo.png` and
+/// `foo.PNG` on a case-sensitive filesystem), pick one input and treat the
+/// rest as failures so parallel workers never write the same file.
+fn resolve_output_collisions(mut files: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
+    let mut by_output: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    for path in files.drain(..) {
+        by_output
+            .entry(path.with_extension("svg"))
+            .or_default()
+            .push(path);
+    }
+
+    let mut to_convert = Vec::with_capacity(by_output.len());
+    let mut collision_failures = 0usize;
+
+    for (output_path, mut sources) in by_output {
+        if sources.len() == 1 {
+            to_convert.push(sources.pop().expect("single source"));
+            continue;
+        }
+
+        sources.sort();
+        let winner_idx = sources
+            .iter()
+            .position(|path| has_lowercase_png_extension(path))
+            .unwrap_or(0);
+        let winner = sources.remove(winner_idx);
+        for loser in sources {
+            eprintln!(
+                "Failed to convert {loser:?}: output path {output_path:?} \
+                 is already used by {winner:?}"
+            );
+            collision_failures += 1;
+        }
+        to_convert.push(winner);
+    }
+
+    (to_convert, collision_failures)
+}
 
 #[derive(Parser)]
 #[command(
@@ -136,7 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let files_to_process: Vec<PathBuf> = if input_path.is_file() {
-        if input_path.extension().and_then(|s| s.to_str()) != Some("png") {
+        if !has_png_extension(&input_path) {
             eprintln!("Error: The provided file is not a PNG.");
             process::exit(1);
         }
@@ -157,39 +210,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::read_dir(&input_path)?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("png")
-            })
+            .filter(|path| path.is_file() && has_png_extension(path))
             .collect()
     } else {
         Vec::new()
     };
 
-    let failures = files_to_process
-        .par_iter()
-        .filter(|path| {
-            let output_path = path.with_extension("svg");
+    let total_files = files_to_process.len();
+    let (files_to_process, collision_failures) = resolve_output_collisions(files_to_process);
 
-            println!("Converting {:?}...", path.file_name().unwrap_or_default());
+    let failures = collision_failures
+        + files_to_process
+            .par_iter()
+            .filter(|path| {
+                let output_path = path.with_extension("svg");
 
-            match convert(&Input::File(path), Some(&output_path)) {
-                Ok(()) => {
-                    println!("Success: {:?}", output_path.file_name().unwrap_or_default());
-                    false
+                println!("Converting {:?}...", path.file_name().unwrap_or_default());
+
+                match convert(&Input::File(path), Some(&output_path)) {
+                    Ok(()) => {
+                        println!("Success: {:?}", output_path.file_name().unwrap_or_default());
+                        false
+                    }
+                    Err(message) => {
+                        eprintln!("{message}");
+                        true
+                    }
                 }
-                Err(message) => {
-                    eprintln!("{message}");
-                    true
-                }
-            }
-        })
-        .count();
+            })
+            .count();
 
     if failures > 0 {
-        eprintln!(
-            "{failures} of {} file(s) failed to convert.",
-            files_to_process.len()
-        );
+        eprintln!("{failures} of {total_files} file(s) failed to convert.");
         process::exit(1);
     }
 
